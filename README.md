@@ -95,6 +95,8 @@ make install
 
 `make` builds `hyprland-gpu-switch.so` with **automatic switching enabled** and **diagnostics disabled**. `make install` installs it to `~/.local/lib/hyprland/`. Parallel builds are supported with `make -j$(nproc)`.
 
+Each invocation recompiles the plugin against the installed development headers, even when an older build exists. Dependency versions are not restricted; incompatible headers or libraries may cause compiler or linker errors.
+
 Use `CXX=g++-14` to select a compiler, or `PREFIX=/custom/prefix` to change the installation prefix. To remove the installed library:
 
 ```sh

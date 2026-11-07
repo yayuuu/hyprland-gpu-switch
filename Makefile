@@ -37,7 +37,9 @@ check-deps:
 $(BUILD_DIR):
 	mkdir -p $@
 
-$(BUILD_DIR)/hyprland-gpu-switch.so: $(SOURCES) $(HEADERS) Makefile $(BUILD_DIR)/gpu-transfer-worker | check-deps $(BUILD_DIR)
+# Recompile against installed headers on every invocation, including after
+# dependency upgrades that do not change any files in this repository.
+$(BUILD_DIR)/hyprland-gpu-switch.so: $(SOURCES) $(HEADERS) Makefile $(BUILD_DIR)/gpu-transfer-worker FORCE | check-deps $(BUILD_DIR)
 	$(CXX) $(COMPILE_FLAGS) -DGPU_TRANSFER_WORKER_PATH='"$(BUILD_DIR)/gpu-transfer-worker"' -shared -fPIC -fno-gnu-unique $(PACKAGE_CFLAGS) $(SOURCES) $(LDFLAGS) $(PACKAGE_LIBS) -o $@.new
 	mv $@.new $@
 
