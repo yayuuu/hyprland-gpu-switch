@@ -87,6 +87,7 @@ struct SState {
     bool producerTracking=false;
     struct SNVSlot {
         SP<Render::ITexture> texture;
+        NColorManagement::PImageDescription pqSource;
         std::unique_ptr<Offload::SharedOutput> externalOutput;
         Offload::FD readComplete;
         Offload::FD outputFD, conversionComplete;
@@ -120,6 +121,11 @@ struct SState {
         uint64_t generation = 0, convertedGeneration = UINT64_MAX, convertedSource = 0;
         std::array<float, 16> convertedColor{};
         std::optional<unsigned> cachedSlot;
+        std::optional<unsigned> lastDrawnSlot;
+        struct {
+            SP<Render::ITexture> texture;
+            NColorManagement::PImageDescription pqSource;
+        } idleFrame;
         Vector2D pendingSize;
         std::chrono::steady_clock::time_point sizeSince{};
         std::string reason = "disabled";
@@ -140,7 +146,6 @@ struct SState {
         dev_t device = 0;
         WP<CWLSurfaceResource> surface;
         PHLWINDOWREF owner;
-        SP<Render::ITexture> safeTexture;
         uint64_t protectedTextures = 0, fallbackBinds = 0, blankBinds = 0, feedbackSent = 0;
         struct SProxy {
             SNV* session=nullptr;
@@ -148,7 +153,9 @@ struct SState {
             NColorManagement::PImageDescription savedDescription;
             std::optional<decltype(g_pHyprRenderer->context().m_cmSettingsCache)> savedCMCache;
             std::optional<unsigned> slot;
-            bool bound = false, nativeLayout = false;
+            bool bound = false;
+            // A buffer can arrive while its transport worker is stopped.
+            std::optional<bool> nativeLayout = false;
             std::string layoutReason;
             std::unique_ptr<Offload::RetainedSource> source;
         };
@@ -178,11 +185,11 @@ static void maintainOffload();
 static void wrapOffloadSurfaces(Render::CRenderContext& ctx, bool subpass=false);
 static void unwrapOffloadSurfaces(Render::CRenderContext& ctx, Render::CRenderPass* pass=nullptr);
 static void preconvertCommittedFrame();
+static bool saveIdleFrame(SState::SNV& nv);
 static Render::CRenderContext* g_transferContext=nullptr;
 static Render::CRenderContext& transferContext() { return g_transferContext?*g_transferContext:g_pHyprRenderer->context(); }
 static Aquamarine::SDMABUFAttrs transferSourceAttributes(const SP<IHLBuffer>& buffer);
 static bool isProtectedInput(Render::ITexture* texture);
-static bool isNativeInput(Render::ITexture* texture);
 static std::string describeVramInput(Render::ITexture* texture);
 static void retainCaptureInput(const Hyprutils::OS::CFileDescriptor& fence, const CHLBufferReference& input);
 static void requestOffloadStop() {
@@ -190,6 +197,11 @@ static void requestOffloadStop() {
     currentNV().lastStopReason = currentNV().reason;
     currentNV().stopRequested = true;
     if (g_state->offloadTimer) g_state->offloadTimer->updateTimeout(std::chrono::milliseconds(1));
+}
+
+static void recordDrawnSlot(SState::SNV& nv, unsigned slot) {
+    nv.lastDrawnSlot = slot;
+    nv.idleFrame = {};
 }
 
 static NColorManagement::PImageDescription sourceDescription(CSurfacePassElement& element) {
@@ -224,7 +236,11 @@ static void maintainOffload() {
     const auto owner = nv.owner.lock();
     const auto now = std::chrono::steady_clock::now();
     const bool haveTextures = std::ranges::any_of(nv.slots, [](const auto& slot) { return bool(slot.texture) || slot.outputFD.value >= 0 || slot.conversionComplete.value >= 0; });
-    const bool idle = !g_state->enabled || !nv.enabled || !owner || !owner->mapped() ||
+    const bool liveSurface = g_state->enabled && nv.enabled && owner && owner->mapped() && !nv.identitySurface.expired();
+    // A worker can stop without changing the live surface's allocation device.
+    // Sending default DMA-BUF feedback here makes clients rebuild the swapchain.
+    if (!liveSurface) setVramInputInactiveForSession(&nv);
+    const bool idle = !liveSurface ||
         (!workerCanStayWarm(nv,owner) && now - nv.lastDraw > std::chrono::milliseconds(500));
     if (!nv.stopRequested && !(idle && nv.client.running()) && !(haveTextures && !nv.client.running())) {
         if (nv.client.running()) nv.client.checkReady();
@@ -232,22 +248,27 @@ static void maintainOffload() {
     }
     if(!nv.stopRequested)nv.lastStopReason=idle?"surface inactive or source output detached":"worker stopped";
     nv.stopRequested = true;
-    setVramInputInactiveForSession(&nv);
     for (const auto& slot : nv.slots) {
         if (slot.awaitingFence) return;
-        if (slot.readComplete.value >= 0) {
-            pollfd p{slot.readComplete.value, POLLIN, 0};
-            if (poll(&p, 1, 0) == 0) return;
+        for (const auto* fence : {&slot.readComplete, &slot.conversionComplete}) {
+            if (fence->value < 0) continue;
+            pollfd p{fence->value, POLLIN, 0};
+            if (poll(&p, 1, 0) <= 0) return;
         }
     }
     if (haveTextures && Render::GL::g_pHyprOpenGL) Render::GL::g_pHyprOpenGL->makeEGLCurrent();
-    if(g_state->vram.session==&nv)g_state->vram.safeTexture.reset();
-    for (auto& slot : nv.slots) { slot.texture.reset(); slot.externalOutput.reset(); slot.readComplete.reset(); slot.outputFD.reset(); slot.conversionComplete.reset(); slot.awaitingFence = false; }
+    if (liveSurface && g_state->vram.session == &nv && g_state->vram.feedback && saveIdleFrame(nv)) return;
+    for (auto& slot : nv.slots) slot = {};
+    nv.lastDrawnSlot.reset();
     nv.client.stop();
     if (!nv.client.running()) {
-        nv.stopRequested = false; nv.owner.reset(); nv.ownerPID = 0; nv.flag = false; nv.nextSlot = 0;
+        nv.stopRequested = false; nv.nextSlot = 0;
+        if (g_state->vram.session != &nv || !g_state->vram.feedback) {
+            nv.owner.reset(); nv.ownerPID = 0; nv.flag = false;
+            nv.sourceCommit.reset(); nv.sourceDestroy.reset(); nv.sourceQueued.reset(); nv.sourceSurface.reset();
+        }
         if(g_state->vram.session!=&nv){nv.sourceGPU.reset();nv.rendererGPU.reset();}
-        nv.sourceCommit.reset(); nv.sourceDestroy.reset(); nv.sourceQueued.reset(); nv.sourceSurface.reset(); nv.cachedSlot.reset();
+        nv.cachedSlot.reset();
         nv.convertedGeneration = UINT64_MAX; nv.route = "idle";
         if (nv.reason == "converted" || nv.reason == "starting") nv.reason = "idle";
     }
@@ -299,6 +320,60 @@ static Aquamarine::SDMABUFAttrs transferSourceAttributes(const SP<IHLBuffer>& bu
     return buffer?buffer->dmabuf():Aquamarine::SDMABUFAttrs{};
 }
 
+static SP<Render::ITexture> allocateLocalOutput(uint32_t width, uint32_t height, uint32_t format) {
+    const auto layout = Offload::transportFormat(format).value();
+    auto output = g_pHyprRenderer->createTexture(layout.opaque);
+    auto* texture = dynamic_cast<Render::GL::CGLTexture*>(output.get());
+    if (!texture) throw std::runtime_error("shared output requires GL texture");
+    texture->allocate({static_cast<double>(width), static_cast<double>(height)}, format);
+    texture->m_type = layout.opaque ? Render::TEXTURE_RGBX : Render::TEXTURE_RGBA;
+    texture->m_isSynchronous = false;
+    GLint binding = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+    glBindTexture(GL_TEXTURE_2D, texture->m_texID);
+    glTexStorage2D(GL_TEXTURE_2D, 1, layout.gl, width, height);
+    glBindTexture(GL_TEXTURE_2D, binding);
+    if (glGetError() != GL_NO_ERROR) throw std::runtime_error("shared output target allocation failed");
+    return output;
+}
+
+// Keep only compositor-owned storage after the worker stops. An external-only
+// result already has a local copy. A direct DMA-BUF import needs one last copy.
+static bool saveIdleFrame(SState::SNV& nv) {
+    if (!nv.lastDrawnSlot) return false;
+    auto& slot = nv.slots[*nv.lastDrawnSlot];
+    nv.lastDrawnSlot.reset();
+    if (!slot.texture || slot.materializationPending) return false;
+    if (slot.externalOutput) {
+        nv.idleFrame = {slot.texture, slot.pqSource};
+        return false;
+    }
+
+    try {
+        auto local = allocateLocalOutput(slot.width, slot.height, slot.format);
+        auto source = std::make_unique<Offload::SharedOutput>();
+        source->import(slot.width, slot.height, slot.format, slot.outputFD.value, slot.offset, slot.stride);
+        source->copy(static_cast<Render::GL::CGLTexture*>(local.get())->m_texID);
+        local->m_imageDescription = slot.texture->m_imageDescription;
+        local->m_transform = slot.texture->m_transform;
+        nv.idleFrame = {std::move(local), slot.pqSource};
+
+        // Keep the import and worker output alive until the snapshot has been
+        // read by the compositor GPU. The next drain pass releases them.
+        auto fence = g_pHyprRenderer->createSyncFDManager();
+        if (fence && fence->isValid()) {
+            slot.externalOutput = std::move(source);
+            slot.readComplete.reset(fence->takeFd().take());
+            return true;
+        }
+        glFinish();
+    } catch (const std::exception& e) {
+        glFinish();
+        LOG(Log::WARN, "[gpu-transfer] cannot retain last frame: {}", e.what());
+    }
+    return false;
+}
+
 static bool materializeOffload(SState::SNVSlot& slot, NColorManagement::PImageDescription packed, Hyprutils::Math::eTransform transform) {
     auto fail = [&](const std::string& reason) { currentNV().reason = reason; currentNV().client.fail(reason); requestOffloadStop(); return false; };
     if (!slot.texture) {
@@ -310,14 +385,7 @@ static bool materializeOffload(SState::SNVSlot& slot, NColorManagement::PImageDe
             try {
                 slot.externalOutput=std::make_unique<Offload::SharedOutput>();
                 slot.externalOutput->import(slot.width,slot.height,output.format,slot.outputFD.value,slot.offset,slot.stride);
-                const bool opaque=Offload::transportFormat(output.format).value().opaque;
-                slot.texture=g_pHyprRenderer->createTexture(opaque);
-                auto* texture=dynamic_cast<Render::GL::CGLTexture*>(slot.texture.get());
-                if(!texture)throw std::runtime_error("shared output requires GL texture");
-                texture->allocate(output.size,output.format);texture->m_type=opaque?Render::TEXTURE_RGBX:Render::TEXTURE_RGBA;texture->m_isSynchronous=false;
-                GLint binding=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&binding);glBindTexture(GL_TEXTURE_2D,texture->m_texID);
-                glTexStorage2D(GL_TEXTURE_2D,1,Offload::transportFormat(slot.format).value().gl,slot.width,slot.height);glBindTexture(GL_TEXTURE_2D,binding);
-                if(glGetError()!=GL_NO_ERROR)throw std::runtime_error("shared output target allocation failed");
+                slot.texture=allocateLocalOutput(slot.width,slot.height,slot.format);
             }catch(const std::exception& e){slot.texture.reset();slot.externalOutput.reset();return fail(e.what());}
         }else slot.texture = g_pHyprRenderer->createTexture(output, true);
         if (!slot.texture || !slot.texture->ok()) return fail("cannot import shared RAM output");
@@ -351,7 +419,6 @@ static bool materializeOffload(SState::SNVSlot& slot, NColorManagement::PImageDe
     slot.materializationPending=false;
     slot.texture->m_imageDescription = packed;
     slot.texture->m_transform = transform;
-    if (g_state->vram.session==&currentNV() && g_state->vram.pid > 0 && g_state->vram.pid == currentNV().ownerPID) g_state->vram.safeTexture = slot.texture;
     return true;
 }
 
@@ -365,19 +432,21 @@ static std::optional<PreparedTexture> prepareOffloadTexture(Render::CRenderConte
     if(!attrs.success)return std::nullopt;
     pid_t clientPID=0;wl_client_get_credentials(data.surface->client(),&clientPID,nullptr,nullptr);
     std::optional<Offload::GPUDevice> producer;
+    SState::SVramInput::SProxy* protectedInput = nullptr;
+    const auto& inputTexture = data.surface->m_current.buffer->m_texture;
+    if (auto* texture = dynamic_cast<Render::GL::CGLTexture*>(inputTexture.get())) {
+        const auto proxy = g_state->vram.proxies.find(texture);
+        if (proxy != g_state->vram.proxies.end() && proxy->second.texture.lock() == inputTexture)
+            protectedInput = &proxy->second;
+    }
     auto cached=g_state->bufferProducers.find(data.surface->m_current.buffer.m_buffer.get());
     if(cached!=g_state->bufferProducers.end() && cached->second.buffer.lock()==data.surface->m_current.buffer.m_buffer)producer=cached->second.device;
-    if(!producer && data.surface->m_current.buffer->m_texture) {
-        const auto* texture=dynamic_cast<Render::GL::CGLTexture*>(data.surface->m_current.buffer->m_texture.get());
-        const auto proxy=g_state->vram.proxies.find(const_cast<Render::GL::CGLTexture*>(texture));
-        // Native allocations may lose generic fence/exporter provenance. Their
-        // construction was already scoped to this producer and inspected by
-        // the worker on that exact GPU. Retain that identity with the texture.
-        if(proxy!=g_state->vram.proxies.end() && proxy->second.texture.lock()==data.surface->m_current.buffer->m_texture && proxy->second.nativeLayout) {
-            const auto* origin=proxy->second.session;
-            if(origin && origin->identitySurface.lock()==data.surface && origin->identityWindow.lock()==data.pWindow)
-                producer=origin->sourceGPU;
-        }
+    // Native allocations can lose exporter/fence provenance. Only reuse the
+    // negotiated producer for buffers belonging to that same surface/window.
+    if (!producer && protectedInput && protectedInput->nativeLayout != false) {
+        const auto* origin = protectedInput->session;
+        if (origin && origin->identitySurface.lock() == data.surface && origin->identityWindow.lock() == data.pWindow)
+            producer = origin->sourceGPU;
     }
     if(!producer) {
         Offload::FD provenanceFence;
@@ -393,6 +462,11 @@ static std::optional<PreparedTexture> prepareOffloadTexture(Render::CRenderConte
         g_state->bufferProducers[data.surface->m_current.buffer.m_buffer.get()]={data.surface->m_current.buffer.m_buffer,*producer};
     }
     const auto renderer=Offload::rendererDevice(g_pCompositor->m_drmRenderNode.fd);
+    if (auto* advertised = g_state->vram.session; advertised && g_state->vram.feedback && g_state->vram.surface.lock() == data.surface) {
+        if ((producer && advertised->sourceGPU && advertised->sourceGPU->id != producer->id) ||
+            (renderer && advertised->rendererGPU && advertised->rendererGPU->id != renderer->id))
+            setVramInputInactiveForSession(advertised);
+    }
     if(!producer || !renderer || producer->id==renderer->id) {
         g_state->reason=(!producer || !renderer)?"GPU provenance unavailable or ambiguous":"producer and compositor use the same GPU";
         return std::nullopt;
@@ -403,8 +477,7 @@ static std::optional<PreparedTexture> prepareOffloadTexture(Render::CRenderConte
     SessionScope selectedScope(selected);
     auto& nv=*selected;
     if(!nv.enabled)return std::nullopt;
-    if(auto* texture=dynamic_cast<Render::GL::CGLTexture*>(data.surface->m_current.buffer->m_texture.get()))
-        if(auto found=g_state->vram.proxies.find(texture);found!=g_state->vram.proxies.end())found->second.session=&nv;
+    if (protectedInput) protectedInput->session = &nv;
     if(nv.owner.lock()==data.pWindow && nv.client.running() && ((nv.sourceGPU && nv.sourceGPU->id!=producer->id) || (nv.rendererGPU && nv.rendererGPU->id!=renderer->id))) {
         nv.reason="GPU route changed";requestOffloadStop();return std::nullopt;
     }
@@ -468,7 +541,10 @@ static std::optional<PreparedTexture> prepareOffloadTexture(Render::CRenderConte
     }
     nv.client.checkReady();
     if (!nv.client.ready) { nv.reason = nv.client.reason; return std::nullopt; }
-    const auto slotIndex = nv.nextSlot % nv.slots.size();
+    auto slotIndex = nv.nextSlot % nv.slots.size();
+    // Eager submissions must not overwrite the last frame actually drawn.
+    if (g_state->vram.session == &nv && nv.lastDrawnSlot == slotIndex)
+        slotIndex = (slotIndex + 1) % nv.slots.size();
     auto& slot = nv.slots[slotIndex];
     if (slot.awaitingFence) { nv.reason = "waiting for destination release fence"; return std::nullopt; }
     struct stat inode{};
@@ -477,7 +553,17 @@ static std::optional<PreparedTexture> prepareOffloadTexture(Render::CRenderConte
     // Layout belongs to the source DMA-BUF, never to that temporary draw view.
     Offload::Packet job{};
     if(copyOnly)job.fdFlags|=Offload::COPY_ONLY;
-    if (isNativeInput(data.surface->m_current.buffer->m_texture.get())) job.fdFlags |= Offload::NATIVE_INPUT;
+    if (protectedInput) {
+        if (!protectedInput->nativeLayout.has_value()) {
+            protectedInput->nativeLayout = nv.client.inspectSource(attrs.fds[0]);
+            if (!protectedInput->nativeLayout.has_value()) {
+                nv.reason = nv.client.reason;
+                requestOffloadStop();
+                return std::nullopt;
+            }
+        }
+        if (*protectedInput->nativeLayout) job.fdFlags |= Offload::NATIVE_INPUT;
+    }
     if (g_state->vram.feedback && g_state->vram.nativeLayout && !(job.fdFlags & Offload::NATIVE_INPUT))
         g_state->vram.layoutDiagnostic = std::format("{}x{} stride={} source={} pass={} current={} ", attrs.size.x, attrs.size.y, attrs.strides[0], job.source, (void*)data.texture.get(), (void*)data.surface->m_current.texture.get()) + describeVramInput(data.surface->m_current.buffer->m_texture.get());
     job.width = attrs.size.x; job.height = attrs.size.y; job.format = attrs.format;
@@ -529,6 +615,7 @@ static std::optional<PreparedTexture> prepareOffloadTexture(Render::CRenderConte
         slot.texture.reset();slot.externalOutput.reset(); // Reimport at the new logical size.
     }
     slot.materializationPending=true;
+    slot.pqSource = copyOnly ? NColorManagement::PImageDescription{} : source;
     slot.outputFD = std::move(received[0]);
     slot.width = response.width; slot.height = response.height; slot.stride = response.stride; slot.offset = response.offset;slot.format=response.format;
     slot.conversionComplete.reset();
@@ -544,7 +631,7 @@ static std::optional<PreparedTexture> prepareOffloadTexture(Render::CRenderConte
     if (!submissionOnly && !materializeOffload(slot, packed, data.texture->m_transform)) return std::nullopt;
     nv.cachedSlot = slotIndex; nv.convertedGeneration = nv.generation;
     nv.convertedSource = job.source; nv.convertedColor = job.color;
-    ++nv.nextSlot; ++nv.frames; nv.reason = "converted";
+    nv.nextSlot = (slotIndex + 1) % nv.slots.size(); ++nv.frames; nv.reason = "converted";
     return PreparedTexture{&nv,static_cast<unsigned>(slotIndex)};
 }
 
@@ -574,8 +661,12 @@ static void preconvertCommittedFrame() {
     const auto owner = nv.owner.lock();
     const auto surface = nv.sourceSurface.lock();
     if (!owner || !owner->mapped() || !surface || !surface->m_current.buffer || !surface->m_current.texture) return;
+    // A hidden commit does not need a copy. An actual overview/capture draw
+    // can still request the latest frame through the regular render pass.
+    if (owner->isHidden() || !owner->m_workspace ||
+        (!(owner->m_state & Desktop::View::WINDOW_STATE_PINNED) && !owner->m_workspace->visible())) return;
     const auto monitor = owner->m_monitor.lock();
-    if (!monitor) return;
+    if (!monitor || !monitor->m_dpmsStatus) return;
     CSurfacePassElement::SRenderData data{}; data.surface = surface; data.texture = surface->m_current.texture; data.pWindow = owner;
     CSurfacePassElement element{data};
     const auto before = nv.frames;
@@ -684,6 +775,7 @@ class COffloadSurfaceElement : public IPassElement {
             }
             slot.readComplete.reset(fence->takeFd().take());
         } else { glFinish(); requestOffloadStop(); }
+        recordDrawnSlot(currentNV(), prepared->slot);
         ++currentNV().windowFrames;
         if (subpass) ++g_state->subpassFrames;
         currentNV().route = subpass ? "subpass composition" : (ctx.m_mode == Render::RENDER_MODE_NORMAL ? "composition" : "window capture");
@@ -781,7 +873,7 @@ void GpuSwitch::initClientTransfer(HANDLE handle) {
     if(!installProducerTracking())g_state->offloadTimer->updateTimeout(std::chrono::milliseconds(10));
     if(!installPassHook())throw std::runtime_error("Cannot hook cross-GPU render pass");
     g_state->closeListener=Event::bus()->m_events.window.close.listen([](PHLWINDOW w) {
-        if(g_state && g_state->vram.owner.lock()==w){setVramInput(false);g_state->vram.safeTexture.reset();g_state->vram.owner.reset();g_state->vram.pid=0;}
+        if(g_state && g_state->vram.owner.lock()==w){setVramInput(false);g_state->vram.owner.reset();g_state->vram.pid=0;}
         if(g_state)for(auto& entry:g_state->sessions)if(entry->identityWindow.lock()==w){SessionScope selected(entry.get());requestOffloadStop();}
     });
 }
@@ -807,6 +899,7 @@ static GpuSwitch::Json transferSessionStatus(const SState::SNV& nv) {
     GpuSwitch::Json result={{"enabled",g_state->enabled},{"ready",nv.client.ready},{"reason",nv.reason},{"worker_reason",nv.client.reason},{"eligibility_reason",g_state->reason},{"last_stop_reason",nv.lastStopReason},
         {"transport",nv.client.copyOnly?"gpu-copy":"pq10-convert"},{"worker",static_cast<unsigned long>(nv.client.workerPID)},
         {"pid",static_cast<unsigned long>(nv.ownerPID)},{"application",nv.identityWindow.lock()?nv.identityWindow.lock()->metadata().appID():""},
+        {"idle_frame",bool(nv.idleFrame.texture)},
         {"source_gpu",nv.sourceGPU?nv.sourceGPU->id:""},{"renderer_gpu",nv.rendererGPU?nv.rendererGPU->id:""},
         {"keep_warm",workerCanStayWarm(nv,nv.owner.lock())},{"eager",nv.eager},{"pipelined_requested",nv.client.pipelined},{"pipelined_active",nv.client.ready && nv.client.pipelinedActive},
         {"prefer_local_input",nv.client.preferLocalInput},{"source_device_local",nv.client.sourceDeviceLocal},

@@ -19,19 +19,13 @@ static bool isProtectedInput(Render::ITexture* texture) {
     return found != g_state->vram.proxies.end() && found->second.texture.lock().get() == texture;
 }
 
-static bool isNativeInput(Render::ITexture* texture) {
-    if (!g_state) return false;
-    auto* gl = dynamic_cast<Render::GL::CGLTexture*>(texture);
-    if (!gl) return false;
-    const auto found = g_state->vram.proxies.find(gl);
-    return found != g_state->vram.proxies.end() && found->second.texture.lock().get() == texture && found->second.nativeLayout;
-}
-
 static std::string describeVramInput(Render::ITexture* texture) {
     const auto* gl = dynamic_cast<Render::GL::CGLTexture*>(texture);
     const auto found = g_state->vram.proxies.find(const_cast<Render::GL::CGLTexture*>(gl));
     if (found == g_state->vram.proxies.end()) return std::format("bufferTex={} untracked", (void*)texture);
-    return std::format("bufferTex={} live={} native={} {}", (void*)texture, found->second.texture.lock().get() == texture, found->second.nativeLayout, found->second.layoutReason);
+    const auto layout = found->second.nativeLayout;
+    const char* native = layout.has_value() ? (*layout ? "yes" : "no") : "pending";
+    return std::format("bufferTex={} live={} native={} {}", (void*)texture, found->second.texture.lock().get() == texture, native, found->second.layoutReason);
 }
 
 using DMABufferFDs=std::array<Hyprutils::OS::CFileDescriptor,4>;
@@ -68,9 +62,10 @@ static SP<Render::ITexture> vramCreateTexture(void* renderer, const Aquamarine::
     proxy->m_opaque = opaque;
     proxy->m_type = opaque ? Render::TEXTURE_RGBX : Render::TEXTURE_RGBA;
     std::erase_if(g_state->vram.proxies, [](const auto& item) { return item.second.texture.expired(); });
-    // Native image layout is selected explicitly for this producer. Padding
-    // in its advertised row pitch does not turn an optimal image into linear.
-    g_state->vram.proxies.emplace(proxy.get(), SState::SVramInput::SProxy{.session = &currentNV(), .texture = proxy, .savedDescription = {}, .savedCMCache = {}, .slot = {}, .bound = false, .nativeLayout = local.value_or(false) && g_state->vram.feedback && g_state->vram.nativeLayout, .layoutReason = {}});
+    // If the worker was idle, classify this buffer when a draw needs it.
+    // Passing an unclassified NVIDIA-local image as linear is unsafe.
+    const auto nativeLayout = g_state->vram.feedback && g_state->vram.nativeLayout ? local : std::optional{false};
+    g_state->vram.proxies.emplace(proxy.get(), SState::SVramInput::SProxy{.session = &currentNV(), .texture = proxy, .nativeLayout = nativeLayout});
     g_state->vram.proxies.at(proxy.get()).layoutReason = std::format("local={} feedback={} requestedNative={} tight={}", local ? (*local ? "yes" : "no") : "unknown", g_state->vram.feedback, g_state->vram.nativeLayout, attrs.strides[0] == attrs.size.x * 8);
     g_state->vram.proxies.at(proxy.get()).source=std::make_unique<Offload::RetainedSource>(attrs);
     ++g_state->vram.protectedTextures;
@@ -104,13 +99,15 @@ static void vramBind(Render::GL::CGLTexture* texture) {
             proxy.slot = ready->slot;
         }
     }
-    auto safe = currentNV().cachedSlot?currentNV().slots[*currentNV().cachedSlot].texture:SP<Render::ITexture>{};
+    auto& nv = currentNV();
+    if (!proxy.slot) proxy.slot = nv.lastDrawnSlot;
+    const auto safe = proxy.slot ? nv.slots[*proxy.slot].texture : nv.idleFrame.texture;
     if (safe && safe->ok()) {
         auto& rd = transferContext().m_data;
-        if (!currentNV().client.copyOnly && surface && monitor && rd.currentFB && surface->m_colorManagement.valid()) {
-            const auto source = NColorManagement::CImageDescription::from(surface->m_colorManagement->imageDescription());
+        const auto source = proxy.slot ? nv.slots[*proxy.slot].pqSource : nv.idleFrame.pqSource;
+        if (source && surface && monitor && rd.currentFB) {
             const auto target = rd.currentFB->imageDescription();
-            if (target && source) {
+            if (target) {
                 proxy.savedCMCache = transferContext().m_cmSettingsCache;
                 const auto originalSettings = g_pHyprRenderer->getCMSettings(transferContext(), source, target, surface, true, monitor->m_sdrMinLuminance, monitor->m_sdrMaxLuminance, true);
                 auto packedSettings = g_pHyprRenderer->getCMSettings(transferContext(), safe->m_imageDescription, target, surface, true, monitor->m_sdrMinLuminance, monitor->m_sdrMaxLuminance, true);
@@ -124,13 +121,12 @@ static void vramBind(Render::GL::CGLTexture* texture) {
         }
         texture->m_imageDescription = safe->m_imageDescription;
         texture->m_cachedStates.fill(std::nullopt);
-        if (!proxy.slot) for (unsigned i = 0; i < currentNV().slots.size(); ++i)
-            if (currentNV().slots[i].texture == safe) { proxy.slot = i; break; }
         // bind() precedes renderToFBInternal(), which reads this description.
         // Parameters set through the proxy apply to the currently bound result.
         safe->bind();
         ++state.fallbackBinds;
     } else {
+        proxy.slot.reset();
         original(texture); // Safe Intel-owned pixel, never the VRAM source.
         ++state.blankBinds;
     }
@@ -144,10 +140,12 @@ static void vramUnbind(Render::GL::CGLTexture* texture) {
     if (found == g_state->vram.proxies.end() || !found->second.bound) return;
     auto& proxy = found->second;
     SessionScope selected(proxy.session);
-    if (proxy.slot && currentNV().client.ready && currentNV().enabled && !currentNV().stopRequested) {
+    // A cached result can still be sampled while its worker is draining.
+    if (proxy.slot) {
         auto fence = g_pHyprRenderer->createSyncFDManager();
         if (fence && fence->isValid()) currentNV().slots[*proxy.slot].readComplete.reset(fence->takeFd().take());
         else { glFinish(); requestOffloadStop(); }
+        recordDrawnSlot(currentNV(), *proxy.slot);
     }
     if (proxy.savedCMCache) { transferContext().m_cmSettingsCache = std::move(*proxy.savedCMCache); proxy.savedCMCache.reset(); }
     texture->m_imageDescription = proxy.savedDescription;
@@ -204,7 +202,9 @@ static bool setVramInput(bool enable, bool native = false) {
     auto& state = g_state->vram;
     if(enable && state.session && state.session!=&currentNV())return false;
     if (!enable) {
+        if (!state.feedback) return true;
         state.feedback = false;
+        if (state.session) state.session->idleFrame = {};
         if (PROTO::linuxDma) for (const auto& feedback : PROTO::linuxDma->m_feedbacks)
             if (feedback->m_surface && feedback->m_surface == state.surface.lock()) feedback->sendDefaultFeedback();
         // Keep protecting already-created source textures until they retire.
@@ -233,7 +233,6 @@ static bool setVramInput(bool enable, bool native = false) {
     state.session=&currentNV();
     state.pid = currentNV().ownerPID; state.owner = currentNV().owner; state.surface = currentNV().sourceSurface;
     state.device = device; state.protectNew = true; state.nativeLayout = native;
-    if (currentNV().cachedSlot) state.safeTexture = currentNV().slots[*currentNV().cachedSlot].texture;
     state.feedback = true;
     const auto before = state.feedbackSent;
     for (const auto& feedback : PROTO::linuxDma->m_feedbacks) sendVramFeedback(feedback.get());
@@ -263,7 +262,7 @@ static void stopVramInput() {
     setVramInput(false);
     removeVramHook(g_vramFeedbackHook); removeVramHook(g_vramUnbindHook);
     removeVramHook(g_vramCtorHook);
-    g_state->vram.proxies.clear(); g_state->vram.safeTexture.reset();g_state->vram.session=nullptr;
+    g_state->vram.proxies.clear();g_state->vram.session=nullptr;
 }
 
 static void setVramInputInactiveForSession(SState::SNV* session){
@@ -276,6 +275,6 @@ static void retireVramSession() {
     auto& state=g_state->vram;
     if(!state.session || state.feedback || state.session->client.running())return;
     if(std::ranges::any_of(state.proxies,[&](const auto& entry){return entry.second.session==state.session;}))return;
-    state.safeTexture.reset();state.owner.reset();state.surface.reset();state.pid=0;
+    state.owner.reset();state.surface.reset();state.pid=0;
     state.protectNew=false;state.nativeLayout=false;state.session=nullptr;
 }

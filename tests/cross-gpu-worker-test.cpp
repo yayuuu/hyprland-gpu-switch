@@ -113,7 +113,14 @@ struct Child {
     FD socket;pid_t pid=0;
     explicit Child(const char* binary){int sockets[2];if(socketpair(AF_UNIX,SOCK_SEQPACKET,0,sockets))throw std::runtime_error("socketpair");socket.reset(sockets[0]);pid=fork();if(!pid){close(sockets[0]);std::string fd=std::to_string(sockets[1]);execl(binary,binary,fd.c_str(),nullptr);_exit(127);}close(sockets[1]);if(pid<0)throw std::runtime_error("fork");}
     Packet receive(std::vector<FD>& fds){pollfd p{socket.value,POLLIN,0};if(poll(&p,1,10000)<=0)throw std::runtime_error("worker timeout");Packet result;if(!Offload::receive(socket.value,result,fds))throw std::runtime_error("worker disconnected");if(result.type==ERROR)throw std::runtime_error(result.error);return result;}
-    ~Child(){socket.reset();if(pid>0){int status;while(waitpid(pid,&status,0)<0 && errno==EINTR){}}}
+    void finish() {
+        socket.reset();
+        if (pid <= 0) return;
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        pid = 0;
+    }
+    ~Child(){finish();}
 };
 int main(int argc,char** argv){
     if(argc!=4 && argc!=5){std::cerr<<"usage: cross-gpu-worker-test WORKER SOURCE_RENDER_NODE TARGET_RENDER_NODE [copy|copy-tiled|pq-native|copy8-native|copy10-native]\n";return 2;}
@@ -150,6 +157,16 @@ int main(int argc,char** argv){
         external->copy(texture);
         GLint viewport[4]{},active=0;GLboolean mask[4]{};glGetIntegerv(GL_VIEWPORT,viewport);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);glGetBooleanv(GL_COLOR_WRITEMASK,mask);
         if(viewport[0]!=2 || viewport[1]!=3 || viewport[2]!=7 || viewport[3]!=9 || active!=GL_TEXTURE2 || mask[0] || !mask[1] || mask[2] || mask[3] || !glIsEnabled(GL_SCISSOR_TEST) || !glIsEnabled(GL_BLEND) || !glIsEnabled(GL_RASTERIZER_DISCARD))throw std::runtime_error("GPU copy leaked GL state");
+        // The idle preview must survive the shared import and the worker.
+        const auto snapshotFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!snapshotFence) throw std::runtime_error("Cannot create snapshot fence");
+        const auto snapshotDone = glClientWaitSync(snapshotFence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
+        glDeleteSync(snapshotFence);
+        if (snapshotDone != GL_ALREADY_SIGNALED && snapshotDone != GL_CONDITION_SATISFIED)
+            throw std::runtime_error("Snapshot copy did not finish");
+        external.reset();
+        fds.clear();
+        child.finish();
         GLuint fbo=0;glGenFramebuffers(1,&fbo);glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
         if(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("Output framebuffer incomplete");
         if(eight) {
@@ -165,7 +182,7 @@ int main(int argc,char** argv){
         std::vector<uint32_t> pixels(64*32);glReadPixels(0,0,64,32,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,pixels.data());if(glGetError()!=GL_NO_ERROR)throw std::runtime_error("Output readback failed");
         for(unsigned i=0;i<64*32;++i){uint32_t pixel=pixels[i];for(unsigned c=0;c<3;++c){auto expected=std::lround(PQLut::exact(std::array<double,3>{.25,.5,1}[c])*1023);if(std::abs(long((pixel>>(c*10))&1023)-expected)>2)throw std::runtime_error("PQ pixel mismatch");}}
         }
-        glDeleteFramebuffers(1,&fbo);glDeleteTextures(1,&texture);external.reset();
-        std::cout<<"PASS: "<<gpu.id<<(copyOnly?" native format + alpha -> native format -> ":" FP16 -> PQ10 -> ")<<target.renderer<<"; no PRIME flag; fence, pixels and GL state verified\n";
+        glDeleteFramebuffers(1,&fbo);glDeleteTextures(1,&texture);
+        std::cout<<"PASS: "<<gpu.id<<(copyOnly?" native format + alpha -> native format -> ":" FP16 -> PQ10 -> ")<<target.renderer<<"; GL state and snapshot pixels after worker shutdown verified\n";
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
